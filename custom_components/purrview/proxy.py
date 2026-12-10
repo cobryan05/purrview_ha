@@ -32,6 +32,7 @@ _UPSTREAM_PATHS = {
     "recording": "/api/recordings/{uuid}/file",
     "snapshot": "/api/watch-events/{uuid}/snapshot",
     "crop": "/api/watch-events/{uuid}/crop",
+    "pose-ref": "/api/presence/poses/{uuid}/ref",
 }
 
 #: Headers worth forwarding from PurrView's response. Everything else (Date, Server, a

@@ -229,6 +229,26 @@ class PurrViewClient:
         data = await self._request_json("GET", "/api/labels")
         return data.get("labels", [])
 
+    async def list_sources(self) -> list[dict[str, str]]:
+        """Every camera, as `[{"uuid", "name"}]`."""
+        data = await self._request_json("GET", "/api/sources/get")
+        return [{"uuid": uuid, "name": s.get("name") or uuid} for uuid, s in data.get("sources", {}).items()]
+
+    async def presence_summary(self, **filters: Any) -> list[dict[str, Any]]:
+        """Seconds recorded per camera and label in a range, as `[{sourceUuid, labelUuid, totalS}]`."""
+        data = await self._request_json("GET", "/api/presence/summary", params=_query_params(filters))
+        return data.get("rows", [])
+
+    async def presence_heatmap(self, **filters: Any) -> dict[str, list]:
+        """`{segments, poses}`: one dwell grid per camera position, and every position in the range."""
+        data = await self._request_json("GET", "/api/presence/heatmap", params=_query_params(filters))
+        return {"segments": data.get("segments", []), "poses": data.get("poses", [])}
+
+    async def presence_paths(self, **filters: Any) -> dict[str, list]:
+        """`{paths, poses}`, newest path first."""
+        data = await self._request_json("GET", "/api/presence/paths", params=_query_params(filters))
+        return {"paths": data.get("paths", []), "poses": data.get("poses", [])}
+
     async def list_events(self, *, limit: int = 200, offset: int = 0, **filters: Any) -> tuple[list[dict], int]:
         """One page of `list_watch_events`, plus the total for that filter set.
 

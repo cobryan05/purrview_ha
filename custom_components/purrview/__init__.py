@@ -28,6 +28,7 @@ from .events import (
     PurrViewRecordingOverlayView,
 )
 from .live_preview import PurrViewLivePreviewView
+from .presence import PurrViewPresenceHeatmapView, PurrViewPresenceOverviewView, PurrViewPresencePathsView
 from .proxy import PurrViewMediaProxyView
 from .services import SERVICE_FLAG_EVENT, async_register_services
 from .watch_profiles import PurrViewProfileSourcesView, PurrViewWatchProfilesView
@@ -39,7 +40,11 @@ _VIEW_REGISTERED_KEY = "_view_registered"
 
 _WWW_DIR = Path(__file__).parent / "www"
 _STATIC_URL_PATH = "/purrview_files"
-_CARD_URLS = (f"{_STATIC_URL_PATH}/purrview-card.js", f"{_STATIC_URL_PATH}/purrview-events-card.js")
+_CARD_URLS = (
+    f"{_STATIC_URL_PATH}/purrview-card.js",
+    f"{_STATIC_URL_PATH}/purrview-events-card.js",
+    f"{_STATIC_URL_PATH}/purrview-heatmap-card.js",
+)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -69,12 +74,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.http.register_view(PurrViewEventGroupsView(hass))
         hass.http.register_view(PurrViewEventHistogramView(hass))
         hass.http.register_view(PurrViewRecordingOverlayView(hass))
+        hass.http.register_view(PurrViewPresenceOverviewView(hass))
+        hass.http.register_view(PurrViewPresenceHeatmapView(hass))
+        hass.http.register_view(PurrViewPresencePathsView(hass))
         # cache_headers=False: an unversioned URL that could otherwise leave a viewer
         # stuck on a stale card after an update until they hard-refresh.
         await hass.http.async_register_static_paths(
             [StaticPathConfig(_STATIC_URL_PATH, str(_WWW_DIR), cache_headers=False)]
         )
-        # Auto-registers both cards as Lovelace resources for every dashboard - the
+        # Auto-registers the cards as Lovelace resources for every dashboard - the
         # viewer never has to add them under Settings > Dashboards > Resources by hand.
         for card_url in _CARD_URLS:
             add_extra_js_url(hass, card_url)
