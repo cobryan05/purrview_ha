@@ -20,7 +20,7 @@
 import { errorText } from './purrview-errors.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const PATH_LIMIT = 300;
+const PATH_LIMIT = 1000;
 const REFRESH_MS = 5 * 60 * 1000;
 const RANGES = [
   ['1d', 'Last 24 hours', 1],
@@ -212,6 +212,7 @@ const STYLE = `
   .bar.heat { background: linear-gradient(90deg, rgba(255,140,40,0.15), rgb(255,200,40)); }
   .bar.paths { background: linear-gradient(90deg, rgb(27,100,190), rgb(204,227,253)); }
   .error { color: var(--error-color); }
+  .capped { color: var(--warning-color, #ffa600); margin-top: 2px; }
 `;
 
 class PurrviewHeatmapCard extends HTMLElement {
@@ -486,9 +487,16 @@ class PurrviewHeatmapCard extends HTMLElement {
       const bits = [`${labelName} on ${camName}: ${formatDuration(this._heat?.total || 0)} seen`];
       if (this._state.showPaths) {
         const n = this._paths.length;
-        bits.push(n >= PATH_LIMIT ? `newest ${PATH_LIMIT} paths` : `${n} path${n === 1 ? '' : 's'}`);
+        bits.push(`${n} path${n === 1 ? '' : 's'}`);
       }
       summary.textContent = bits.join(' · ');
+      const all = pathRes.paths || [];
+      if (this._state.showPaths && all.length >= PATH_LIMIT) {
+        const oldest = parseDate(all[all.length - 1].startedAt);
+        const note = el('div', 'capped', `Showing only the newest ${PATH_LIMIT} paths, since ${when(oldest)}. Pick a shorter range to see older ones.`);
+        note.dataset.testid = 'heatmap-paths-capped';
+        summary.appendChild(note);
+      }
     }
     this._renderLegend();
     this._draw();
