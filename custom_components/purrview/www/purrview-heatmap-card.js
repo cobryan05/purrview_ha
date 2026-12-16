@@ -11,6 +11,7 @@
  *   default_source: <camera uuid>               (optional - else that subject's busiest camera)
  *   default_range: '1d'|'7d'|'30d'|'90d'        (optional, default '7d')
  *   show_paths: <bool>                          (optional, default true)
+ *   replay_speed: 10|60|360|1440|3600           (optional, default 60)
  *
  * Only subjects opted into "Location history" on a PurrView watcher have data. A camera
  * that moved during the range has two coordinate systems that do not line up, so the
@@ -31,6 +32,9 @@ const RANGES = [
 const HEAT_RGB = [255, 140, 40];
 const PATH_OLD = [27, 100, 190];
 const PATH_NEW = [204, 227, 253];
+const LIVE_RGB = [70, 225, 255];
+const QUIET_RGB = [170, 178, 190];
+const REPLAY_SPEEDS = [10, 60, 360, 1440, 3600];
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -55,6 +59,12 @@ function parseDate(value) {
 
 function when(date) {
   return date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+function clock(date) {
+  return date.toLocaleString(undefined, {
+    weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
+  });
 }
 
 export function decodeGrid(b64) {
@@ -167,6 +177,102 @@ export function defaultPosition(positions, withData) {
   return (latest || positions[positions.length - 1])?.key ?? null;
 }
 
+// ── replay: a hand-copy of PurrView's nvr/activity/replay.js, checked by
+// tests/test_card_replay_mirror.py. Edit both together. ──
+
+/** Real seconds a finished path stays highlighted, so a 20-second walk is visible at 1440×. */
+const FADE_REAL_S = 1.5;
+
+/**
+ * @param {Array<{startedAt: string, endedAt: string, points: number[][]}>} paths
+ * @param {(value: string) => number} toMs
+ */
+function buildTimeline(paths, toMs) {
+  const entries = paths
+    .filter(p => (p.points || []).length >= 2)
+    .map(p => {
+      const start = toMs(p.startedAt);
+      return { path: p, start, end: Math.max(start, toMs(p.endedAt)) };
+    })
+    .sort((a, b) => a.start - b.start);
+  return {
+    entries,
+    start: entries.length ? entries[0].start : 0,
+    end: entries.reduce((m, e) => Math.max(m, e.end), entries.length ? entries[0].start : 0),
+  };
+}
+
+/**
+ * Where an entry is at `t`: `upcoming`, `live`, `fading` (with `f` 0→1 over `holdMs`
+ * after it ended) or `done`.
+ */
+function phaseAt(entry, t, holdMs) {
+  if (t < entry.start) return { phase: 'upcoming' };
+  if (t <= entry.end) return { phase: 'live' };
+  if (holdMs > 0 && t < entry.end + holdMs) return { phase: 'fading', f: (t - entry.end) / holdMs };
+  return { phase: 'done' };
+}
+
+/** The path's points up to `t`, the last one interpolated so the head moves smoothly. */
+function pointsUntil(entry, t) {
+  const pts = entry.path.points;
+  const rel = (t - entry.start) / 1000;
+  if (rel < 0) return [];
+  const out = [];
+  for (let i = 0; i < pts.length; i++) {
+    const [pt, x, y] = pts[i];
+    if (pt <= rel) {
+      out.push([x, y]);
+      continue;
+    }
+    const [qt, qx, qy] = pts[i - 1];
+    const k = pt > qt ? (rel - qt) / (pt - qt) : 1;
+    out.push([qx + (x - qx) * k, qy + (y - qy) * k]);
+    break;
+  }
+  return out;
+}
+
+/** True while anything is live or still fading at `t`. */
+function busyAt(timeline, t, holdMs) {
+  for (const e of timeline.entries) {
+    if (e.start > t) break;
+    if (t <= e.end + holdMs) return true;
+  }
+  return false;
+}
+
+/** The start of the first path beginning after `t`, or null. */
+function nextStartAfter(timeline, t) {
+  for (const e of timeline.entries) if (e.start > t) return e.start;
+  return null;
+}
+
+/**
+ * Move the playhead on by `dtMs` of data time. With `skipQuiet`, a playhead that lands
+ * where nothing is moving jumps straight to the next path's start.
+ */
+function advance(timeline, t, dtMs, { skipQuiet = true, holdMs = 0 } = {}) {
+  let next = t + dtMs;
+  if (skipQuiet && !busyAt(timeline, next, holdMs)) {
+    const upcoming = nextStartAfter(timeline, t);
+    if (upcoming != null && upcoming > next) next = upcoming;
+  }
+  return Math.min(next, timeline.end + holdMs);
+}
+
+/** Moving now, counting only live paths (not fading ones). */
+function liveCount(timeline, t) {
+  let n = 0;
+  for (const e of timeline.entries) {
+    if (e.start > t) break;
+    if (t <= e.end) n++;
+  }
+  return n;
+}
+
+// ── end replay ──
+
 async function signPath(hass, path, expires) {
   try {
     const result = await hass.callWS({ type: 'auth/sign_path', path, expires });
@@ -211,6 +317,26 @@ const STYLE = `
   .bar { display: inline-block; width: 60px; height: 8px; border-radius: 4px; }
   .bar.heat { background: linear-gradient(90deg, rgba(255,140,40,0.15), rgb(255,200,40)); }
   .bar.paths { background: linear-gradient(90deg, rgb(27,100,190), rgb(204,227,253)); }
+  .replay-btn {
+    font: inherit; font-size: 0.9em; padding: 3px 10px; border-radius: 14px; cursor: pointer;
+    border: 1px solid var(--primary-color); background: transparent; color: var(--primary-color);
+  }
+  .replay-btn[aria-pressed="true"] { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .replay { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .replay[hidden] { display: none; }
+  .replay-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 0.9em; }
+  .replay-row .spacer { flex: 1; }
+  .replay-row label { display: flex; gap: 4px; align-items: center; cursor: pointer; }
+  .play {
+    font: inherit; width: 2.4em; padding: 3px 0; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--primary-color); background: var(--primary-color); color: var(--text-primary-color, #fff);
+  }
+  .play:disabled { opacity: 0.4; cursor: default; }
+  .clock { font-variant-numeric: tabular-nums; font-weight: 500; }
+  .moving { color: var(--secondary-text-color); }
+  .ticks { width: calc(100% - 16px); height: 8px; margin: 0 8px; border-radius: 3px; background: rgba(127, 127, 127, 0.15); }
+  .scrub { width: 100%; margin: 0; accent-color: var(--primary-color); }
+  .bar.replay { width: 30px; background: rgb(70, 225, 255); box-shadow: 0 0 5px rgba(70, 225, 255, 0.8); }
   .error { color: var(--error-color); }
   .capped { color: var(--warning-color, #ffa600); margin-top: 2px; }
 `;
@@ -227,6 +353,8 @@ class PurrviewHeatmapCard extends HTMLElement {
       showHeat: true,
       showPaths: config.show_paths !== false,
       poseKey: null,
+      replaySpeed: REPLAY_SPEEDS.includes(Number(config.replay_speed)) ? Number(config.replay_speed) : 60,
+      replaySkipQuiet: true,
     };
     if (!this._built) this._build();
     this._els.title.textContent = config.title || 'Location history';
@@ -260,8 +388,14 @@ class PurrviewHeatmapCard extends HTMLElement {
   }
 
   connectedCallback() {
-    this._resize = this._resize || new ResizeObserver(() => this._draw());
-    if (this._els) this._resize.observe(this._els.stage);
+    this._resize = this._resize || new ResizeObserver(() => {
+      this._renderTicks();
+      this._draw();
+    });
+    if (this._els) {
+      this._resize.observe(this._els.stage);
+      this._resize.observe(this._els.ticks);
+    }
     // A dashboard left open keeps filling in as the watcher flushes.
     this._timer = window.setInterval(() => {
       if (this._hass && document.visibilityState === 'visible') void this._reload();
@@ -269,6 +403,7 @@ class PurrviewHeatmapCard extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this._stopPlaying();
     this._resize?.disconnect();
     window.clearInterval(this._timer);
   }
@@ -305,6 +440,12 @@ class PurrviewHeatmapCard extends HTMLElement {
     };
     const heatBox = toggle('Heatmap', true);
     const pathsBox = toggle('Paths', true);
+    const replayBtn = el('button', 'replay-btn', '▶ Replay');
+    replayBtn.type = 'button';
+    replayBtn.dataset.testid = 'heatmap-replay';
+    replayBtn.title = 'Play this range’s paths back in time order';
+    replayBtn.setAttribute('aria-pressed', 'false');
+    toggles.appendChild(replayBtn);
     toolbar.appendChild(toggles);
 
     const notices = el('div');
@@ -320,9 +461,36 @@ class PurrviewHeatmapCard extends HTMLElement {
     stage.append(img, canvas, tooltip);
     const legend = el('div', 'legend');
 
-    card.append(title, toolbar, notices, summary, stage, legend);
+    const replayBar = el('div', 'replay');
+    replayBar.hidden = true;
+    const row = el('div', 'replay-row');
+    const playBtn = el('button', 'play', '▶');
+    playBtn.type = 'button';
+    playBtn.setAttribute('aria-label', 'Play');
+    const clockText = el('span', 'clock');
+    const movingText = el('span', 'moving');
+    const speedSel = el('select');
+    speedSel.setAttribute('aria-label', 'Replay speed');
+    for (const sp of REPLAY_SPEEDS) speedSel.appendChild(new Option(`${sp}×`, String(sp)));
+    speedSel.value = String(this._state.replaySpeed);
+    const skipBox = Object.assign(el('input'), { type: 'checkbox', checked: true });
+    const skipLabel = el('label');
+    skipLabel.append(skipBox, document.createTextNode('Skip quiet time'));
+    row.append(playBtn, clockText, movingText, el('span', 'spacer'), speedSel, skipLabel);
+    const ticks = el('canvas', 'ticks');
+    const scrub = Object.assign(el('input'), { type: 'range', min: '0', max: '0', step: '1000', value: '0' });
+    scrub.className = 'scrub';
+    scrub.setAttribute('aria-label', 'Replay position');
+    replayBar.append(row, ticks, scrub);
+
+    card.append(title, toolbar, notices, summary, stage, replayBar, legend);
     root.append(style, card);
-    this._els = { title, subject, camera, range, heatBox, pathsBox, notices, summary, stage, img, canvas, tooltip, legend };
+    this._els = {
+      title, subject, camera, range, heatBox, pathsBox, notices, summary, stage, img, canvas, tooltip, legend,
+      replayBtn, replayBar, playBtn, clockText, movingText, speedSel, skipBox, ticks, scrub,
+    };
+    this._replay = { open: false, playing: false, t: 0, last: null, raf: null, timeline: buildTimeline([], () => 0) };
+    this._heatLayer = null;
     this._built = true;
     this._rows = [];
     this._labels = new Map();
@@ -353,7 +521,37 @@ class PurrviewHeatmapCard extends HTMLElement {
     });
     pathsBox.addEventListener('change', () => {
       this._state.showPaths = pathsBox.checked;
+      if (this._replay.open) {
+        this._renderLegend();
+        this._draw();
+        return;
+      }
       void this._load();
+    });
+    replayBtn.addEventListener('click', () => {
+      const open = !this._replay.open;
+      this._setReplayOpen(open);
+      if (open && !this._paths.length && !this._state.showPaths) {
+        void this._load().then(() => this._renderTicks());
+      } else {
+        this._renderTicks();
+        this._updateReplayUi();
+        this._renderLegend();
+        this._draw();
+      }
+    });
+    playBtn.addEventListener('click', () => (this._replay.playing ? this._stopPlaying() : this._play()));
+    scrub.addEventListener('input', () => {
+      this._replay.t = this._replay.timeline.start + Number(scrub.value);
+      this._replay.last = null;
+      this._updateReplayUi();
+      this._draw();
+    });
+    speedSel.addEventListener('change', () => {
+      this._state.replaySpeed = Number(speedSel.value);
+    });
+    skipBox.addEventListener('change', () => {
+      this._state.replaySkipQuiet = skipBox.checked;
     });
     canvas.addEventListener('mousemove', (e) => this._hover(e));
     canvas.addEventListener('mouseleave', () => {
@@ -435,6 +633,7 @@ class PurrviewHeatmapCard extends HTMLElement {
     this._heat = null;
     this._paths = [];
     if (!this._state.labelUuid || !this._state.sourceUuid) {
+      this._resetTimeline();
       summary.textContent = this._rows.length
         ? 'Choose a subject and a camera.'
         : 'No location history yet. Pick subjects under a PurrView watcher’s “Location history” setting.';
@@ -452,7 +651,9 @@ class PurrviewHeatmapCard extends HTMLElement {
     try {
       [heatRes, pathRes] = await Promise.all([
         this._hass.callApi('GET', `${base}/presence-heatmap?${q}`),
-        this._state.showPaths ? this._hass.callApi('GET', `${base}/presence-paths?${q}&limit=${PATH_LIMIT}`) : { paths: [] },
+        this._state.showPaths || this._replay.open
+          ? this._hass.callApi('GET', `${base}/presence-paths?${q}&limit=${PATH_LIMIT}`)
+          : { paths: [] },
       ]);
     } catch (err) {
       if (seq !== this._seq) return;
@@ -475,6 +676,7 @@ class PurrviewHeatmapCard extends HTMLElement {
       this._heat = { grid, w: segment.gridW, h: segment.gridH, max: heatScale(grid), total: segment.totalS };
     }
     this._paths = (pathRes.paths || []).filter((p) => (p.poseUuid || '') === key);
+    this._resetTimeline();
     // Backfilled history has no frame of its own; the newest view is the best guess.
     this._showFrame(poses.find((p) => p.uuid === key) || poses[poses.length - 1] || null);
     this._renderNotices(positions);
@@ -485,13 +687,13 @@ class PurrviewHeatmapCard extends HTMLElement {
       summary.textContent = `No location history for ${labelName} on ${camName} in this range.`;
     } else {
       const bits = [`${labelName} on ${camName}: ${formatDuration(this._heat?.total || 0)} seen`];
-      if (this._state.showPaths) {
+      if (this._state.showPaths || this._replay.open) {
         const n = this._paths.length;
         bits.push(`${n} path${n === 1 ? '' : 's'}`);
       }
       summary.textContent = bits.join(' · ');
       const all = pathRes.paths || [];
-      if (this._state.showPaths && all.length >= PATH_LIMIT) {
+      if ((this._state.showPaths || this._replay.open) && all.length >= PATH_LIMIT) {
         const oldest = parseDate(all[all.length - 1].startedAt);
         const note = el('div', 'capped', `Showing only the newest ${PATH_LIMIT} paths, since ${when(oldest)}. Pick a shorter range to see older ones.`);
         note.dataset.testid = 'heatmap-paths-capped';
@@ -555,11 +757,113 @@ class PurrviewHeatmapCard extends HTMLElement {
       item.append('Less time', el('span', 'bar heat'), `More (${formatDuration(this._heat.max)}+ in one spot)`);
       legend.appendChild(item);
     }
-    if (this._state.showPaths && this._paths.length) {
+    if (this._replay.open && this._paths.length) {
+      const item = el('span');
+      item.append(el('span', 'bar replay'), `Moving now · ${this._state.showPaths ? 'other paths faded' : 'turn on Paths to see the rest faded'}`);
+      legend.appendChild(item);
+    } else if (this._state.showPaths && this._paths.length) {
       const item = el('span');
       item.append('Older path', el('span', 'bar paths'), 'Newer');
       legend.appendChild(item);
     }
+  }
+
+  _holdMs() {
+    return FADE_REAL_S * 1000 * this._state.replaySpeed;
+  }
+
+  _resetTimeline() {
+    const r = this._replay;
+    r.timeline = buildTimeline(this._paths, (v) => parseDate(v).getTime());
+    if (r.t < r.timeline.start || r.t > r.timeline.end) r.t = r.timeline.start;
+    this._els.scrub.max = String(Math.max(0, r.timeline.end - r.timeline.start));
+    this._renderTicks();
+    this._updateReplayUi();
+  }
+
+  _renderTicks() {
+    const { ticks } = this._els;
+    const rect = ticks.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    ticks.width = Math.max(1, Math.round(rect.width * dpr));
+    ticks.height = Math.max(1, Math.round(rect.height * dpr));
+    const ctx = ticks.getContext('2d');
+    ctx.clearRect(0, 0, ticks.width, ticks.height);
+    const { entries, start, end } = this._replay.timeline;
+    const span = end - start;
+    if (!entries.length || span <= 0) return;
+    ctx.fillStyle = `rgba(${PATH_OLD.join(',')},0.85)`;
+    for (const e of entries) {
+      const x0 = ((e.start - start) / span) * ticks.width;
+      const x1 = ((e.end - start) / span) * ticks.width;
+      ctx.fillRect(x0, 0, Math.max(dpr, x1 - x0), ticks.height);
+    }
+  }
+
+  _updateReplayUi() {
+    const r = this._replay;
+    const { playBtn, scrub, clockText, movingText } = this._els;
+    const has = r.timeline.entries.length > 0;
+    playBtn.disabled = scrub.disabled = !has;
+    playBtn.textContent = r.playing ? '❚❚' : '▶';
+    playBtn.setAttribute('aria-label', r.playing ? 'Pause' : 'Play');
+    scrub.value = String(Math.max(0, r.t - r.timeline.start));
+    clockText.textContent = has ? clock(new Date(r.t)) : 'No paths to replay in this range';
+    const n = has ? liveCount(r.timeline, r.t) : 0;
+    movingText.textContent = has ? (n ? `${n} moving` : 'nothing moving') : '';
+  }
+
+  _setReplayOpen(open) {
+    const { replayBar, replayBtn } = this._els;
+    this._replay.open = open;
+    replayBar.hidden = !open;
+    replayBtn.setAttribute('aria-pressed', String(open));
+    replayBtn.textContent = open ? '■ Stop replay' : '▶ Replay';
+    this._hoverPath = null;
+    if (!open) this._stopPlaying();
+  }
+
+  _stopPlaying() {
+    const r = this._replay;
+    if (!r) return;
+    r.playing = false;
+    r.last = null;
+    if (r.raf != null) cancelAnimationFrame(r.raf);
+    r.raf = null;
+    this._updateReplayUi();
+  }
+
+  _play() {
+    const r = this._replay;
+    if (!r.timeline.entries.length) return;
+    if (r.t >= r.timeline.end) r.t = r.timeline.start;
+    r.playing = true;
+    r.last = null;
+    this._updateReplayUi();
+    if (r.raf == null) r.raf = requestAnimationFrame((now) => this._tick(now));
+  }
+
+  _tick(now) {
+    const r = this._replay;
+    r.raf = null;
+    if (!r.playing || !this.isConnected) {
+      r.playing = false;
+      return;
+    }
+    // Capped so a backgrounded tab doesn't leap hours on return.
+    const dt = r.last == null ? 0 : Math.min(100, now - r.last);
+    r.last = now;
+    const hold = this._holdMs();
+    r.t = advance(r.timeline, r.t, dt * this._state.replaySpeed, { skipQuiet: this._state.replaySkipQuiet, holdMs: hold });
+    if (r.t >= r.timeline.end + hold) {
+      r.t = r.timeline.end;
+      this._stopPlaying();
+      this._draw();
+      return;
+    }
+    this._updateReplayUi();
+    this._draw();
+    r.raf = requestAnimationFrame((n) => this._tick(n));
   }
 
   _geometry() {
@@ -581,28 +885,10 @@ class PurrviewHeatmapCard extends HTMLElement {
     const ctx = this._els.canvas.getContext('2d');
     ctx.clearRect(0, 0, w, h);
     const heat = this._heat;
-    if (this._state.showHeat && heat && heat.max > 0) {
-      const off = document.createElement('canvas');
-      off.width = heat.w;
-      off.height = heat.h;
-      const octx = off.getContext('2d');
-      const image = octx.createImageData(heat.w, heat.h);
-      for (let i = 0; i < heat.grid.length; i++) {
-        const v = Math.min(1, heat.grid[i] / heat.max);
-        if (v <= 0) continue;
-        // Square root: dwell time is heavily skewed, and linear alpha hides all but the bed.
-        const a = Math.sqrt(v);
-        image.data[i * 4] = HEAT_RGB[0];
-        image.data[i * 4 + 1] = Math.round(HEAT_RGB[1] + (230 - HEAT_RGB[1]) * a * 0.6);
-        image.data[i * 4 + 2] = HEAT_RGB[2];
-        image.data[i * 4 + 3] = Math.round(40 + 200 * a);
-      }
-      octx.putImageData(image, 0, 0);
-      ctx.save();
-      ctx.imageSmoothingEnabled = true;
-      ctx.filter = `blur(${Math.round((w / heat.w) * 0.7)}px)`;
-      ctx.drawImage(off, 0, 0, w, h);
-      ctx.restore();
+    if (this._state.showHeat && heat && heat.max > 0) ctx.drawImage(this._heatCanvas(w, h), 0, 0);
+    if (this._replay.open) {
+      this._drawReplay(ctx, w, h, dpr);
+      return;
     }
     if (this._state.showPaths && this._paths.length) {
       const n = this._paths.length;
@@ -635,10 +921,102 @@ class PurrviewHeatmapCard extends HTMLElement {
     }
   }
 
+  _heatCanvas(w, h) {
+    const heat = this._heat;
+    const cached = this._heatLayer;
+    if (cached && cached.heat === heat && cached.w === w && cached.h === h) return cached.canvas;
+    const layer = document.createElement('canvas');
+    layer.width = w;
+    layer.height = h;
+    const ctx = layer.getContext('2d');
+    const off = document.createElement('canvas');
+    off.width = heat.w;
+    off.height = heat.h;
+    const octx = off.getContext('2d');
+    const image = octx.createImageData(heat.w, heat.h);
+    for (let i = 0; i < heat.grid.length; i++) {
+      const v = Math.min(1, heat.grid[i] / heat.max);
+      if (v <= 0) continue;
+      // Square root: dwell time is heavily skewed, and linear alpha hides all but the bed.
+      const a = Math.sqrt(v);
+      image.data[i * 4] = HEAT_RGB[0];
+      image.data[i * 4 + 1] = Math.round(HEAT_RGB[1] + (230 - HEAT_RGB[1]) * a * 0.6);
+      image.data[i * 4 + 2] = HEAT_RGB[2];
+      image.data[i * 4 + 3] = Math.round(40 + 200 * a);
+    }
+    octx.putImageData(image, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.filter = `blur(${Math.round((w / heat.w) * 0.7)}px)`;
+    ctx.drawImage(off, 0, 0, w, h);
+    this._heatLayer = { canvas: layer, w, h, heat };
+    return layer;
+  }
+
+  _drawReplay(ctx, w, h, dpr) {
+    const r = this._replay;
+    const hold = this._holdMs();
+    const quiet = [];
+    const fading = [];
+    const live = [];
+    for (const e of r.timeline.entries) {
+      const ph = phaseAt(e, r.t, hold);
+      if (ph.phase === 'live') live.push(e);
+      else if (ph.phase === 'fading') fading.push([e, ph.f]);
+      else if (this._state.showPaths) quiet.push([e, ph.phase === 'done' ? 0.3 : 0.14]);
+    }
+    const scaled = (pts) => pts.map(([x, y]) => [x * w, y * h]);
+    const full = (e) => scaled(e.path.points.map(([, x, y]) => [x, y]));
+    const stroke = (pts, rgba, width) => {
+      ctx.strokeStyle = rgba;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      pts.forEach(([x, y], k) => (k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+      ctx.stroke();
+    };
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    for (const [e, a] of quiet) stroke(full(e), `rgba(${QUIET_RGB.join(',')},${a})`, 1.5 * dpr);
+    for (const [e, f] of fading) {
+      const [cr, cg, cb] = mix(LIVE_RGB, QUIET_RGB, f);
+      const a = 0.95 - (this._state.showPaths ? 0.65 : 0.95) * f;
+      const highlighted = this._hoverPath === e.path;
+      stroke(full(e), highlighted ? 'rgba(255,255,255,1)' : `rgba(${cr},${cg},${cb},${a})`, (highlighted ? 4 : 3 - f) * dpr);
+    }
+    for (const e of live) {
+      const pts = scaled(pointsUntil(e, r.t));
+      if (!pts.length) continue;
+      const highlighted = this._hoverPath === e.path;
+      ctx.shadowColor = `rgba(${LIVE_RGB.join(',')},0.8)`;
+      ctx.shadowBlur = 8 * dpr;
+      if (pts.length > 1) {
+        stroke(pts, highlighted ? 'rgba(255,255,255,1)' : `rgba(${LIVE_RGB.join(',')},1)`, (highlighted ? 4 : 3) * dpr);
+      }
+      const [hx, hy] = pts[pts.length - 1];
+      ctx.beginPath();
+      ctx.arc(hx, hy, 6 * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff';
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.lineWidth = 2.5 * dpr;
+      ctx.strokeStyle = `rgba(${LIVE_RGB.join(',')},1)`;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /** Paths the pointer can pick: all of them, or during replay only the highlighted ones. */
+  _hittablePaths() {
+    const r = this._replay;
+    if (!r.open) return this._state.showPaths ? this._paths : [];
+    const hold = this._holdMs();
+    return r.timeline.entries.filter((e) => ['live', 'fading'].includes(phaseAt(e, r.t, hold).phase)).map((e) => e.path);
+  }
+
   _nearestPath(px, py, w, h, radius) {
     let best = null;
     let bestD = radius;
-    for (const p of this._paths) {
+    for (const p of this._hittablePaths()) {
       const pts = p.points.map(([, x, y]) => [x * w, y * h]);
       for (let k = 1; k < pts.length; k++) {
         const [ax, ay] = pts[k - 1];
@@ -662,7 +1040,7 @@ class PurrviewHeatmapCard extends HTMLElement {
     const { w, h, dpr } = this._geometry();
     const px = (e.clientX - rect.left) * dpr;
     const py = (e.clientY - rect.top) * dpr;
-    const found = this._state.showPaths ? this._nearestPath(px, py, w, h, 10 * dpr) : null;
+    const found = this._nearestPath(px, py, w, h, 10 * dpr);
     if (found !== this._hoverPath) {
       this._hoverPath = found;
       this._draw();
