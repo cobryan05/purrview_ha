@@ -79,6 +79,17 @@ Both cards have a proper visual editor. Every instance, camera, profile and
 filter is a dropdown or a checklist, so you never have to go hunting for a uuid
 to paste.
 
+### Location history card
+
+`purrview-heatmap-card` shows where a subject spends its time on one camera, as a
+heatmap over that camera's view, plus the paths it walked. Pick the subject, the
+camera and the last 24 hours, 7, 30 or 90 days. Hover a spot for how long was
+spent there, or a path for when it was walked.
+
+Only subjects you opt in under a PurrView watcher's **Location history** setting
+are recorded. If a camera was moved during the range, the card warns you and
+shows each camera position separately, because the two views don't line up.
+
 ### Media browser
 
 Your PurrView recordings show up under **Media** in the Home Assistant sidebar,
@@ -153,7 +164,7 @@ dashboard.
 
 ## Card YAML
 
-You should not need this — both cards are fully configurable from the visual
+You should not need this — every card is fully configurable from the visual
 editor. But if you build your dashboards in YAML:
 
 ```yaml
@@ -178,7 +189,17 @@ default_rule_uuids: []                 # optional, preset event-type filter
 show_overlay: true                     # optional, detection boxes on by default
 ```
 
-One useful detail about the `default_*` filters: they are also what the card's
+```yaml
+type: custom:purrview-heatmap-card
+entry_id: <purrview config entry id>   # required
+title: Location history                # optional
+default_label: <label uuid>            # optional, else the most-seen subject
+default_source: <camera uuid>          # optional, else that subject's busiest camera
+default_range: 7d                      # optional: 1d | 7d | 30d | 90d
+show_paths: true                       # optional
+```
+
+One useful detail about the events card's `default_*` filters: they are also what the card's
 **Reset filters** button returns to, not just where it starts. So a card you build
 for the back-garden camera snaps back to the back garden, not to everything.
 
