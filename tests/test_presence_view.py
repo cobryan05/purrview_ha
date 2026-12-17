@@ -7,6 +7,9 @@ query each view produces are what is checked.
 
 from urllib.parse import parse_qs
 
+import pytest
+from aiohttp import ClientConnectionError
+
 from homeassistant.setup import async_setup_component
 
 from custom_components.purrview.presence import (
@@ -83,6 +86,29 @@ class TestHeatmapAndPaths:
         client = await hass_client()
 
         resp = await client.get(f"/api/purrview/entry-1/presence-heatmap?{ONE_SUBJECT}")
+
+        assert resp.status == 502
+
+
+class TestUpstreamUnavailable:
+    """PurrView down, or a version without `/api/presence/*`: a 502 the card can report,
+    not a 500 with a traceback on every refresh."""
+
+    @pytest.mark.parametrize(
+        ("route", "upstream"),
+        [
+            (f"presence-overview?{RANGE}", "summary"),
+            (f"presence-heatmap?{ONE_SUBJECT}", "heatmap"),
+            (f"presence-paths?{ONE_SUBJECT}", "paths"),
+        ],
+    )
+    @pytest.mark.parametrize("failure", [{"status": 404}, {"exc": ClientConnectionError()}, {"exc": TimeoutError()}])
+    async def test_is_a_502(self, hass, hass_client, aioclient_mock, route, upstream, failure):
+        await _register(hass)
+        aioclient_mock.get(f"{BASE}/api/presence/{upstream}", **failure)
+        client = await hass_client()
+
+        resp = await client.get(f"/api/purrview/entry-1/{route}")
 
         assert resp.status == 502
 

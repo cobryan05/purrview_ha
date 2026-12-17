@@ -52,7 +52,7 @@ class PurrViewPresenceOverviewView(HomeAssistantView):
         try:
             rows = await client.presence_summary(start=filters["start"], end=filters["end"])
             sources = await client.list_sources()
-        except PurrViewApiError as err:
+        except (PurrViewApiError, ClientError, TimeoutError) as err:
             raise web.HTTPBadGateway(reason=str(err)) from err
         # Names only; without the tree the card lists subjects flat.
         try:
@@ -77,7 +77,7 @@ class PurrViewPresenceHeatmapView(HomeAssistantView):
         filters = _filters(request.query, ("source_uuid", "label_uuid", "start", "end"))
         try:
             return self.json(await client.presence_heatmap(**filters))
-        except PurrViewApiError as err:
+        except (PurrViewApiError, ClientError, TimeoutError) as err:
             raise web.HTTPBadGateway(reason=str(err)) from err
 
 
@@ -100,5 +100,5 @@ class PurrViewPresencePathsView(HomeAssistantView):
             raise web.HTTPBadRequest(reason="limit must be an integer") from err
         try:
             return self.json(await client.presence_paths(limit=limit, **filters))
-        except PurrViewApiError as err:
+        except (PurrViewApiError, ClientError, TimeoutError) as err:
             raise web.HTTPBadGateway(reason=str(err)) from err

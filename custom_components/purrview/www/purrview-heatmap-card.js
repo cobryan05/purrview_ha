@@ -23,6 +23,7 @@ import { errorText } from './purrview-errors.js';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PATH_LIMIT = 1000;
 const REFRESH_MS = 5 * 60 * 1000;
+const OPTIONS_RETRY_MS = 30 * 1000;
 const RANGES = [
   ['1d', 'Last 24 hours', 1],
   ['7d', 'Last 7 days', 7],
@@ -344,7 +345,6 @@ const STYLE = `
 class PurrviewHeatmapCard extends HTMLElement {
   setConfig(config) {
     if (!config?.entry_id) throw new Error('purrview-heatmap-card: "entry_id" is required');
-    const entryChanged = this._config && this._config.entry_id !== config.entry_id;
     this._config = config;
     this._state = {
       labelUuid: config.default_label || null,
@@ -359,8 +359,11 @@ class PurrviewHeatmapCard extends HTMLElement {
     if (!this._built) this._build();
     this._els.title.textContent = config.title || 'Location history';
     this._els.range.value = this._state.rangeKey;
+    this._els.heatBox.checked = this._state.showHeat;
     this._els.pathsBox.checked = this._state.showPaths;
-    if (this._hass && (entryChanged || this._loadedOnce)) void this._reload();
+    this._els.speedSel.value = String(this._state.replaySpeed);
+    this._els.skipBox.checked = this._state.replaySkipQuiet;
+    if (this._hass) void this._reload();
   }
 
   set hass(hass) {
@@ -577,7 +580,6 @@ class PurrviewHeatmapCard extends HTMLElement {
 
   async _reload() {
     if (!this._hass || !this._config) return;
-    this._loadedOnce = true;
     try {
       const data = await this._hass.callApi('GET', `purrview/${this._config.entry_id}/presence-overview?${this._query()}`);
       this._rows = data.rows || [];
@@ -614,7 +616,6 @@ class PurrviewHeatmapCard extends HTMLElement {
     const { camera } = this._els;
     const seconds = this._state.labelUuid ? secondsByCamera(this._rows, this._labels, this._state.labelUuid) : new Map();
     const cams = [...this._sources.values()].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-    // Cameras with data for this subject first, busiest first.
     cams.sort((a, b) => (seconds.get(b.uuid) || 0) - (seconds.get(a.uuid) || 0));
     camera.innerHTML = '';
     for (const c of cams) {
@@ -657,6 +658,10 @@ class PurrviewHeatmapCard extends HTMLElement {
       ]);
     } catch (err) {
       if (seq !== this._seq) return;
+      this._stopPlaying();
+      this._resetTimeline();
+      this._renderLegend();
+      this._draw();
       summary.innerHTML = '';
       summary.appendChild(el('span', 'error', `Could not load location history: ${errorText(err)}`));
       return;
@@ -686,7 +691,7 @@ class PurrviewHeatmapCard extends HTMLElement {
     if (!this._heat && !this._paths.length) {
       summary.textContent = `No location history for ${labelName} on ${camName} in this range.`;
     } else {
-      const bits = [`${labelName} on ${camName}: ${formatDuration(this._heat?.total || 0)} seen`];
+      const bits = [this._heat ? `${labelName} on ${camName}: ${formatDuration(this._heat.total)} seen` : `${labelName} on ${camName}`];
       if (this._state.showPaths || this._replay.open) {
         const n = this._paths.length;
         bits.push(`${n} path${n === 1 ? '' : 's'}`);
@@ -705,6 +710,7 @@ class PurrviewHeatmapCard extends HTMLElement {
   }
 
   async _showFrame(pose) {
+    const token = (this._frameSeq = (this._frameSeq || 0) + 1);
     const { img, stage } = this._els;
     const ref = pose?.refs?.find((r) => r.regime === 'day') || pose?.refs?.[0];
     stage.style.aspectRatio = ref ? `${ref.width || 16} / ${ref.height || 9}` : '16 / 9';
@@ -714,6 +720,7 @@ class PurrviewHeatmapCard extends HTMLElement {
       return;
     }
     const signed = await signPath(this._hass, `/api/purrview/${this._config.entry_id}/pose-ref/${pose.uuid}`, 300);
+    if (token !== this._frameSeq) return;
     if (!signed) {
       img.hidden = true;
       return;
@@ -1049,7 +1056,8 @@ class PurrviewHeatmapCard extends HTMLElement {
     if (found) {
       const start = parseDate(found.startedAt);
       const end = parseDate(found.endedAt);
-      text = `${found.labelName || ''} · ${when(start)} · ${formatDuration((end - start) / 1000)}`;
+      const name = found.labelName || this._labels.get(found.labelUuid)?.name;
+      text = [name, when(start), formatDuration((end - start) / 1000)].filter(Boolean).join(' · ');
     } else if (this._state.showHeat && this._heat) {
       const heat = this._heat;
       const col = Math.min(heat.w - 1, Math.floor((px / w) * heat.w));
@@ -1093,9 +1101,11 @@ class PurrviewHeatmapCardEditor extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
-    if (!this._built) this._build();
+    if (!this._built) {
+      this._build();
+      this._sync();
+    }
     this._els.entrySelector.hass = hass;
-    this._sync();
     void this._maybeLoadOptions();
   }
 
@@ -1115,6 +1125,7 @@ class PurrviewHeatmapCardEditor extends HTMLElement {
     entrySelector.addEventListener('value-changed', (ev) => {
       ev.stopPropagation();
       this._optionsFor = undefined;
+      this._options = { subjects: [], sources: [] };
       this._update({ entry_id: ev.detail.value });
       void this._maybeLoadOptions();
     });
@@ -1154,8 +1165,9 @@ class PurrviewHeatmapCardEditor extends HTMLElement {
 
   async _maybeLoadOptions() {
     const entryId = this._config?.entry_id;
-    if (!entryId || !this._hass || this._optionsFor === entryId) return;
-    this._optionsFor = entryId;
+    if (!entryId || !this._hass || this._optionsFor === entryId || this._loadingFor === entryId) return;
+    if (this._failedFor === entryId && Date.now() - this._failedAt < OPTIONS_RETRY_MS) return;
+    this._loadingFor = entryId;
     const end = new Date();
     const start = new Date(end.getTime() - 90 * DAY_MS);
     try {
@@ -1163,13 +1175,20 @@ class PurrviewHeatmapCardEditor extends HTMLElement {
         'GET',
         `purrview/${entryId}/presence-overview?start=${encodeURIComponent(start.toISOString())}&end=${encodeURIComponent(end.toISOString())}`
       );
+      if (this._config?.entry_id !== entryId) return;
       const labels = new Map((data.labels || []).map((l) => [l.uuid, l]));
       this._options = {
         subjects: subjectOptions(data.rows || [], labels),
         sources: [...(data.sources || [])].sort((a, b) => (a.name || '').localeCompare(b.name || '')),
       };
+      this._optionsFor = entryId;
     } catch {
+      if (this._config?.entry_id !== entryId) return;
       this._options = { subjects: [], sources: [] };
+      this._failedFor = entryId;
+      this._failedAt = Date.now();
+    } finally {
+      if (this._loadingFor === entryId) this._loadingFor = undefined;
     }
     this._sync();
   }

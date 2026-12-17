@@ -2,8 +2,8 @@
 
 The card's replay helpers are a hand-copy of the app's `nvr/activity/replay.js`; the two
 repos share no build step, so this runs both over one scripted replay and asserts they
-agree, rather than pinning either to literals. Needs the sibling app checkout and node,
-and skips when either is absent.
+agree, rather than pinning either to literals. Needs node and a sibling app checkout
+that has replay.js, and skips without either.
 """
 
 import json
@@ -16,12 +16,13 @@ import pytest
 _REPO = Path(__file__).resolve().parents[1]
 _HARNESS = _REPO / "tests" / "js" / "replay_mirror.mjs"
 _APP_REPO = Path(__file__).resolve().parents[2] / "whiskerwatcher"
+_APP_REPLAY = _APP_REPO / "apps" / "image_tagging_server" / "static" / "js" / "app" / "nvr" / "activity" / "replay.js"
 
 _node = shutil.which("node")
 
 pytestmark = [
     pytest.mark.skipif(_node is None, reason="node is not installed"),
-    pytest.mark.skipif(not _APP_REPO.is_dir(), reason=f"no app checkout at {_APP_REPO}"),
+    pytest.mark.skipif(not _APP_REPLAY.is_file(), reason=f"no replay.js in the app checkout at {_APP_REPO}"),
 ]
 
 
